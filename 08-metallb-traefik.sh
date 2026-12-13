@@ -170,7 +170,8 @@ if [[ "${CACHE_MODE}" != "online" && -n "${LOCAL_CHART}" ]]; then
   echo "[КЭШ] Установка Traefik из локального чарта: ${LOCAL_CHART}"
   helm upgrade --install traefik "${LOCAL_CHART}" \
     --namespace traefik --create-namespace \
-    -f "${VALUES_FILE}" --wait
+    -f "${VALUES_FILE}" --set ports.traefik.expose.default=true \
+    --wait
 elif [[ "${CACHE_MODE}" == "offline" ]]; then
   echo "[ОШИБКА] Режим --offline, но архив чарта Traefik не найден в ${ASSETS_DIR}/helm/" >&2
   exit 1
@@ -180,12 +181,41 @@ else
   helm repo update >/dev/null
   helm upgrade --install traefik traefik/traefik \
     --namespace traefik --create-namespace \
-    -f "${VALUES_FILE}" --wait
+    -f "${VALUES_FILE}" --set ports.traefik.expose.default=true \
+    --wait
 fi
+
+echo "=== Ожидание выдачи EXTERNAL-IP от MetalLB ==="
+TRAEFIK_IP=""
+for _ in $(seq 1 30); do
+  TRAEFIK_IP="$(kubectl -n traefik get svc traefik -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+  [[ -n "${TRAEFIK_IP}" ]] && break
+  sleep 1
+done
+
+if [[ -z "${TRAEFIK_IP}" ]]; then
+  echo "[ОШИБКА] MetalLB не выдал EXTERNAL-IP сервису traefik за 30 секунд." >&2
+  exit 1
+fi
+echo "Выданный адрес Traefik: ${TRAEFIK_IP}"
+
+sudo -v
+sudo sed -i -E \
+  -e '/^# >>> K8S-LAB-INGRESS-START/,/^# <<< K8S-LAB-INGRESS-END/d' \
+  -e '/[[:space:]](whoami\.lab|traefik\.lab)([[:space:]]|$)/d' \
+  /etc/hosts
+
+sudo tee -a /etc/hosts >/dev/null <<EOF
+# >>> K8S-LAB-INGRESS-START
+${TRAEFIK_IP} ${DOMAINS}
+# <<< K8S-LAB-INGRESS-END
+EOF
+
+echo "[OK] В /etc/hosts на $(hostname) записано: ${TRAEFIK_IP} ${INGRESS_DOMAINS}"
 
 echo ""
 echo "=============================================================================="
 echo "[ГОТОВО] Этап 8 завершён. Проверка сервиса Traefik:"
 kubectl -n traefik get svc traefik
-echo "Ожидаемый EXTERNAL-IP: ${POOL_IP}"
+echo "Ожидаемый EXTERNAL-IP: ${TRAEFIK_IP}"
 echo "=============================================================================="
